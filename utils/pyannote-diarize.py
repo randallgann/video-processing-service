@@ -1,9 +1,11 @@
+import os
+
 import requests
 
 url = "https://api.pyannote.ai/v1/diarize"
-API_KEY = "***REMOVED***"
-file_url = 'https://storage.googleapis.com/mm-audio-files/606_-_Hawk_Tuah_Crypto_Scam_1991_s_Best_Films_Precognition_Time_Loops_History_funny_btc.mp3'
-webhook_url = 'https://webhook-service-879200966247.us-south1.run.app/your-webhook-url'
+API_KEY = os.environ["PYANNOTE_API_KEY"]
+file_url = os.environ["AUDIO_FILE_URL"]  # public or signed URL of the audio file
+webhook_url = os.environ["DIARIZATION_WEBHOOK_URL"]
 headers = {
    "Authorization": f"Bearer {API_KEY}"
 }

@@ -20,3 +20,6 @@ key.json
 .venv
 .pytest_cache
 __pycache__/
+
+# Internal working files: kept on disk, not published
+docs/review/
