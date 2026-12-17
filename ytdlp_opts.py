@@ -4,11 +4,14 @@ yt-dlp options and the proxy-aware extract/retry loop, shared by the audio downl
 (captions.py). Both must reach YouTube the same way: same player clients, same proxy
 pinning, same cookie fallback, same 403/429/bot-check retry.
 """
+import contextlib
+import logging
 import os
 import random
 import re
 import shutil
 import sys
+import threading
 import time
 import urllib.parse
 
@@ -16,6 +19,41 @@ import yt_dlp
 
 from proxy_chain import (DEFAULT_CAPACITY_POLL_SECONDS, DEFAULT_CAPACITY_WAIT_SECONDS, ProxyCapacityError,
                          ProxyChain, redact)
+
+_slot_logger = logging.getLogger('ytdlp_opts')
+
+
+def parse_ytdlp_concurrency(value, default=2):
+    """YTDLP_CONCURRENCY (TRANSCRIPTOR_MEMORY R3/R3a): yt-dlp runs at once in this process. Any yt-dlp extraction can
+    solve the JS challenge with a deno process, so this bounds the solvers, whatever MAX_MESSAGES is."""
+    try:
+        n = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default, f"YTDLP_CONCURRENCY={value!r} is not a whole number; using {default}"
+    if n < 1:
+        return default, f"YTDLP_CONCURRENCY={n} is below 1; using {default}"
+    return n, None
+
+
+YTDLP_CONCURRENCY, YTDLP_CONCURRENCY_WARNING = parse_ytdlp_concurrency(os.environ.get('YTDLP_CONCURRENCY', '2'))
+YTDLP_SLOT_WAIT_LOG_SECONDS = 60
+_ytdlp_slots = threading.BoundedSemaphore(YTDLP_CONCURRENCY)
+
+
+@contextlib.contextmanager
+def ytdlp_slot(stage, url):
+    """Hold one of YTDLP_CONCURRENCY slots around one yt-dlp run (probe, captions or download); one INFO line when the
+    wait passes YTDLP_SLOT_WAIT_LOG_SECONDS."""
+    waited_from = time.monotonic()
+    if not _ytdlp_slots.acquire(timeout=YTDLP_SLOT_WAIT_LOG_SECONDS):
+        _slot_logger.info(f"ytdlp_slot_wait {stage} waiting over {YTDLP_SLOT_WAIT_LOG_SECONDS}s for one of "
+                          f"{YTDLP_CONCURRENCY} yt-dlp slots: {url}")
+        _ytdlp_slots.acquire()
+        _slot_logger.info(f"yt-dlp slot free for {stage} after {time.monotonic() - waited_from:.0f}s: {url}")
+    try:
+        yield
+    finally:
+        _ytdlp_slots.release()
 
 # Failures that depend on which proxy exit IP we got, so a different IP can succeed:
 # YouTube's bot check, a media URL rejected for the requesting IP, and rate limiting.
@@ -74,6 +112,13 @@ class _RedactingLogger:
 
 
 def extract_with_bot_check_retry(ydl_opts, url, proxied, download=True, attempts=None):
+    """_extract_with_bot_check_retry under one yt-dlp slot (R3a): the probe and the captions fetch run in this process
+    through here. The download runs in a child process and holds its slot in the parent (cloud-vm-processor)."""
+    with ytdlp_slot('extract' if download else 'probe', url):
+        return _extract_with_bot_check_retry(ydl_opts, url, proxied, download=download, attempts=attempts)
+
+
+def _extract_with_bot_check_retry(ydl_opts, url, proxied, download=True, attempts=None):
     """
     Download with yt-dlp, retrying failures that depend on the proxy exit IP.
 

@@ -635,32 +635,60 @@ def test_whisper_quality_unaffected_by_the_kill_switch(worker, monkeypatch, capl
     assert 'Captions disabled' not in caplog.text
 
 
-# TRANSCRIPTOR_MEMORY R3: at most DOWNLOAD_CONCURRENCY downloads at once; the other stages are not limited
-def test_downloads_are_serialised_but_other_stages_are_not(worker, processor, monkeypatch):
+
+# TRANSCRIPTOR_MEMORY R3/R3a: every yt-dlp run (probe, captions, download) holds one of YTDLP_CONCURRENCY slots;
+# chunking, uploads and transcription do not
+def test_ytdlp_runs_never_overlap_at_one_slot_while_transcription_does(worker, processor, monkeypatch):
+    import ytdlp_opts
     run, calls, state = worker
     state['captions'] = None
-    monkeypatch.setattr(processor, '_download_slots', threading.BoundedSemaphore(1))
+    monkeypatch.setattr(ytdlp_opts, '_ytdlp_slots', threading.BoundedSemaphore(1))
     lock = threading.Lock()
-    active = {'download': 0, 'download_max': 0}
-    all_transcribing = threading.Barrier(3, timeout=5)
+    active = {'now': 0, 'max': 0, 'runs': []}
+    ytdlp_running = threading.Event()
+    overlapped = []
+
+    def ytdlp_run(kind):
+        with lock:
+            active['now'] += 1
+            active['max'] = max(active['max'], active['now'])
+            active['runs'].append(kind)
+            ytdlp_running.set()
+        time.sleep(0.03)
+        with lock:
+            active['now'] -= 1
+            if active['now'] == 0:
+                ytdlp_running.clear()
+
+    def fake_extract(opts, url, proxied, download=True, attempts=None):
+        ytdlp_run('probe' if not download else 'captions')
+        return dict(state['info']), 'x'
+    monkeypatch.setattr(ytdlp_opts, '_extract_with_bot_check_retry', fake_extract)
+
+    # probe and captions through the real slotted entry point, as probe_video and captions.py call it
+    def probe_video(url, work_dir):
+        info, _ = processor.extract_with_bot_check_retry({}, url, proxied=False, download=False)
+        return info
+
+    def fetch_captions(url, lang='en', *, work_dir, info=None):
+        ytdlp_opts.extract_with_bot_check_retry({}, url, proxied=False)
+        return None
+
     plain_download = processor.download_video
-    plain_transcribe = processor.transcribe_chunks_parallel
 
     def download_video(url, out_dir):
-        with lock:
-            active['download'] += 1
-            active['download_max'] = max(active['download_max'], active['download'])
-        time.sleep(0.05)
-        try:
-            return plain_download(url, out_dir)
-        finally:
-            with lock:
-                active['download'] -= 1
+        ytdlp_run('download')
+        return plain_download(url, out_dir)
+
+    plain_transcribe = processor.transcribe_chunks_parallel
 
     def transcribe(chunks, **kw):
-        all_transcribing.wait()   # breaks (and the test fails) unless all three are transcribing at once
+        # Another message's yt-dlp run happens while this one transcribes: transcription is outside the slot.
+        overlapped.append(ytdlp_running.wait(timeout=1))
         return plain_transcribe(chunks, **kw)
 
+    monkeypatch.setattr(processor, 'probe_video', probe_video)
+    monkeypatch.setattr(processor, 'fetch_captions', fetch_captions)
     monkeypatch.setattr(processor, 'download_video', download_video)
     monkeypatch.setattr(processor, 'transcribe_chunks_parallel', transcribe)
     messages = []
@@ -668,57 +696,73 @@ def test_downloads_are_serialised_but_other_stages_are_not(worker, processor, mo
     for t in threads:
         t.start()
     for t in threads:
-        t.join(10)
-    assert calls['download'] == 3 and active['download_max'] == 1
-    assert not all_transcribing.broken and calls['transcribe'] == 3
+        t.join(15)
+    assert sorted(active['runs']) == ['captions'] * 3 + ['download'] * 3 + ['probe'] * 3
+    assert active['max'] == 1, 'two yt-dlp runs overlapped at YTDLP_CONCURRENCY=1'
+    assert any(overlapped), 'no transcription ran alongside a yt-dlp run'
     assert [m.acks for m in messages] == [1, 1, 1]
     assert [c['status'] for c in calls['completions']] == ['completed'] * 3
 
 
-def test_slot_wait_over_the_threshold_is_logged_once(processor, monkeypatch, caplog):
-    monkeypatch.setattr(processor, '_download_slots', threading.BoundedSemaphore(1))
-    monkeypatch.setattr(processor, 'DOWNLOAD_WAIT_LOG_SECONDS', 0.05)
-    monkeypatch.setattr(processor, 'download_video', lambda url, out: ('a', 'd'))
-    processor._download_slots.acquire()
-    result = {}
+def test_slot_wait_over_the_threshold_is_logged_once(monkeypatch, caplog):
+    import ytdlp_opts
+    monkeypatch.setattr(ytdlp_opts, '_ytdlp_slots', threading.BoundedSemaphore(1))
+    monkeypatch.setattr(ytdlp_opts, 'YTDLP_SLOT_WAIT_LOG_SECONDS', 0.05)
+    ytdlp_opts._ytdlp_slots.acquire()
+    done = threading.Event()
+
+    def holder():
+        with ytdlp_opts.ytdlp_slot('download', URL):
+            done.set()
     with caplog.at_level(logging.INFO):
-        t = threading.Thread(target=lambda: result.update(r=processor.download_with_slot(URL, '/tmp')))
+        t = threading.Thread(target=holder)
         t.start()
         time.sleep(0.2)
-        processor._download_slots.release()
+        ytdlp_opts._ytdlp_slots.release()
         t.join(5)
-    assert result['r'] == ('a', 'd')
-    waits = [r.getMessage() for r in caplog.records if r.getMessage().startswith('download_slot_wait')]
-    assert len(waits) == 1 and 'one of' in waits[0]
-    assert processor._download_slots.acquire(blocking=False), 'the slot is released after the download'
+    assert done.is_set()
+    waits = [r.getMessage() for r in caplog.records if r.getMessage().startswith('ytdlp_slot_wait')]
+    assert len(waits) == 1 and waits[0].startswith('ytdlp_slot_wait download waiting over')
+    assert ytdlp_opts._ytdlp_slots.acquire(blocking=False), 'the slot is released'
 
 
-def test_no_wait_line_when_a_slot_is_free(processor, monkeypatch, caplog):
-    monkeypatch.setattr(processor, '_download_slots', threading.BoundedSemaphore(2))
-    monkeypatch.setattr(processor, 'download_video', lambda url, out: ('a', 'd'))
+def test_no_wait_line_when_a_slot_is_free(monkeypatch, caplog):
+    import ytdlp_opts
+    monkeypatch.setattr(ytdlp_opts, '_ytdlp_slots', threading.BoundedSemaphore(2))
     with caplog.at_level(logging.INFO):
-        assert processor.download_with_slot(URL, '/tmp') == ('a', 'd')
-    assert not [r for r in caplog.records if 'download_slot_wait' in r.getMessage()]
+        with ytdlp_opts.ytdlp_slot('probe', URL):
+            pass
+    assert not [r for r in caplog.records if 'ytdlp_slot_wait' in r.getMessage()]
 
 
-def test_slot_is_released_when_the_download_fails(processor, monkeypatch):
-    monkeypatch.setattr(processor, '_download_slots', threading.BoundedSemaphore(1))
+@pytest.mark.parametrize('where', ['download', 'extract'])
+def test_slot_is_released_when_yt_dlp_fails(processor, monkeypatch, where):
+    import ytdlp_opts
+    monkeypatch.setattr(ytdlp_opts, '_ytdlp_slots', threading.BoundedSemaphore(1))
 
-    def boom(url, out):
+    def boom(*a, **k):
         raise RuntimeError('page needs to be reloaded')
-    monkeypatch.setattr(processor, 'download_video', boom)
+    if where == 'download':
+        monkeypatch.setattr(processor, 'download_video', boom)
+        call = lambda: processor.download_with_slot(URL, '/tmp')
+    else:
+        monkeypatch.setattr(ytdlp_opts, '_extract_with_bot_check_retry', boom)
+        call = lambda: ytdlp_opts.extract_with_bot_check_retry({}, URL, proxied=False)
     with pytest.raises(RuntimeError):
-        processor.download_with_slot(URL, '/tmp')
-    assert processor._download_slots.acquire(blocking=False)
+        call()
+    assert ytdlp_opts._ytdlp_slots.acquire(blocking=False)
+
+
+def test_the_processor_and_captions_share_one_slot_pool(processor):
+    import ytdlp_opts
+    assert processor.extract_with_bot_check_retry is ytdlp_opts.extract_with_bot_check_retry
+    assert processor.ytdlp_slot is ytdlp_opts.ytdlp_slot
 
 
 @pytest.mark.parametrize('value, expected, warns', [
     ('2', 2, False), ('1', 1, False), (' 4 ', 4, False), ('0', 2, True), ('-3', 2, True), ('', 2, True),
     ('two', 2, True), (None, 2, True)])
-def test_download_concurrency_parse(processor, value, expected, warns):
-    n, warning = processor.parse_download_concurrency(value)
+def test_ytdlp_concurrency_parse(value, expected, warns):
+    import ytdlp_opts
+    n, warning = ytdlp_opts.parse_ytdlp_concurrency(value)
     assert n == expected and bool(warning) == warns
-
-
-def test_download_concurrency_defaults_to_two(processor):
-    assert processor.DOWNLOAD_CONCURRENCY == 2 or os.environ.get('DOWNLOAD_CONCURRENCY')
