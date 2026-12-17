@@ -794,8 +794,11 @@ def transcribe_chunk_replicate(chunk_info, model_type=None, model_version=None):
 
             # A disabled or missing version: no retry on it; once on the other model (WHISPER_PIN R3).
             # is_fast_model picks that model's inputs and its parser branch on the next pass.
-            if is_version_unavailable(e) and not switched_model:
+            # Every unavailable pin is named (once per process), the second one too; the switch happens once.
+            version_unavailable = is_version_unavailable(e)
+            if version_unavailable:
                 log_version_unavailable(model_id, version_id)
+            if version_unavailable and not switched_model:
                 failed_pin = f"{model_id}:{version_id[:12]}"
                 try:
                     model_id, version_id, is_fast_model = get_model_info("openai" if is_fast_model else "fast")

@@ -99,11 +99,16 @@ def test_a_422_that_is_not_about_the_version_is_retried_as_before(processor, cal
     assert result['segments']
 
 
-def test_both_pins_dead_fails_after_one_call_each(processor, calls):
-    calls.script.update({'vaibhavs10/incredibly-fast-whisper': [DISABLED], 'openai/whisper': [DISABLED]})
-    result = processor.transcribe_chunk_replicate(CHUNK, model_type='fast')
-    assert models(calls) == ['vaibhavs10/incredibly-fast-whisper', 'openai/whisper']
-    assert result['failed'] is True and 'Version disabled' in result['error']
+def test_both_pins_dead_fails_after_one_call_each_and_names_both(processor, calls, caplog):
+    calls.script.update({'vaibhavs10/incredibly-fast-whisper': [DISABLED, DISABLED], 'openai/whisper': [DISABLED, DISABLED]})
+    with caplog.at_level(logging.ERROR):
+        result = processor.transcribe_chunk_replicate(CHUNK, model_type='fast')
+        again = processor.transcribe_chunk_replicate(dict(CHUNK, id=1), model_type='fast')
+    assert models(calls) == ['vaibhavs10/incredibly-fast-whisper', 'openai/whisper'] * 2   # still one switch per chunk
+    assert result['failed'] is True and 'Version disabled' in result['error'] and again['failed'] is True
+    named = [r.getMessage() for r in caplog.records if r.getMessage().startswith('whisper_version_disabled')]
+    assert named == ['whisper_version_disabled model=vaibhavs10/incredibly-fast-whisper version=c6433aab18b7',
+                     'whisper_version_disabled model=openai/whisper version=8099696689d2']   # each pin once per process
 
 
 def test_no_other_model_configured_fails_without_retrying_the_dead_pin(processor, calls, monkeypatch):
