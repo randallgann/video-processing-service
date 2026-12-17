@@ -15,8 +15,7 @@ MAIN_AUDIO_OPTS = {
     'quiet': False,
     'no_warnings': False,
     'extract_flat': False,
-    'remote_components': ['ejs:github'],
-    'extractor_args': {'youtube': {'player_client': ['android', 'ios', 'tv']}},
+    'extractor_args': {'youtube': {'player_client': ['default']}},
     'socket_timeout': 60,
     'retries': 10,
     'fragment_retries': 10,
@@ -123,8 +122,17 @@ def test_captions_options(no_proxy, tmp_path):
     assert opts['subtitleslangs'] == ['es']
     assert 'postprocessors' not in opts and 'format' not in opts
     # Same network behaviour as the audio path.
-    for key in ('extractor_args', 'remote_components', 'socket_timeout', 'retries', 'fragment_retries'):
+    for key in ('extractor_args', 'socket_timeout', 'retries', 'fragment_retries'):
         assert opts[key] == MAIN_AUDIO_OPTS[key]
+
+
+# TRANSCRIPTOR_YTDLP R4/R5: the android client returns no formats since 2026-12, and the EJS solver
+# comes from the pinned yt-dlp-ejs package, not a run-time GitHub fetch. Neither may come back.
+@pytest.mark.parametrize('audio', [True, False])
+def test_no_android_client_and_no_remote_components(no_proxy, tmp_path, audio):
+    opts = build_ydl_opts(str(tmp_path), audio=audio)
+    assert 'android' not in opts['extractor_args']['youtube']['player_client']
+    assert 'remote_components' not in opts
 
 
 def test_proxy_for_attempt_pins_and_walks_the_pool(monkeypatch):

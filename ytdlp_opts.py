@@ -247,15 +247,13 @@ def build_ydl_opts(download_path, *, audio, lang='en'):
         'no_warnings': False,
         'extract_flat': False,
         'restrictfilenames': True,
-        # Allow yt-dlp to fetch the EJS challenge-solver script (run via deno) so the
-        # YouTube nsig "n challenge" can be solved; without it format extraction fails
-        # with "Requested format is not available".
-        'remote_components': ['ejs:github'],
-        # The default `web` player client now fails YouTube's player challenge
-        # ("The page needs to be reloaded"), independent of IP or cookies. The
-        # `android` client extracts formats and captions reliably; list order is
-        # the fallback order (yt-dlp tries each until one succeeds).
-        'extractor_args': {'youtube': {'player_client': ['android', 'ios', 'tv']}},
+        # YouTube's player challenge is solved by the EJS script from the yt-dlp-ejs package
+        # (pinned through yt-dlp[default] in requirements-optimized.txt) run by deno, so no
+        # remote_components fetch from GitHub is needed. `default` is yt-dlp's maintained client
+        # set with its own fallbacks. `android` (used until 2026-12) now returns no formats, and
+        # yt-dlp before the EJS releases failed with "The page needs to be reloaded"
+        # (TRANSCRIPTOR_YTDLP R4, R5). The same list serves the audio, the probe and captions.
+        'extractor_args': {'youtube': {'player_client': ['default']}},
         # Residential proxies are slower/flakier than a direct datacenter link, so
         # the default 20s read timeout trips mid-download of the googlevideo CDN
         # stream. Give it room and retry transient proxy drops.
