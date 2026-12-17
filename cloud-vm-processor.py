@@ -178,6 +178,73 @@ def get_model_info(model_type=None, model_version=None):
     
     return model_id, model_version, is_fast_model
 
+
+# WHISPER_PIN R3: a pinned Replicate version that is disabled or gone fails every call the same way
+# (2026-12-17: 422 "Version disabled" on incredibly-fast-whisper), so retrying it only burns the
+# budget. It is permanent for that model: the chunk goes once to the other Whisper model instead.
+VERSION_UNAVAILABLE_MARKERS = ("version disabled", "version does not exist", "not found")
+
+
+def is_version_unavailable(error):
+    """True for an HTTP 422 from Replicate saying the pinned version is disabled or does not exist."""
+    message = str(error)
+    if getattr(error, "status", None) != 422 and not re.search(r"\b422\b", message):
+        return False
+    lowered = message.lower()
+    return any(marker in lowered for marker in VERSION_UNAVAILABLE_MARKERS)
+
+
+_version_unavailable_logged = set()
+_version_unavailable_lock = threading.Lock()
+
+
+def log_version_unavailable(model_id, version_id):
+    """One ERROR line per process and pin, the line the usage watch names (WHISPER_PIN R3, R6)."""
+    with _version_unavailable_lock:
+        if (model_id, version_id) in _version_unavailable_logged:
+            return False
+        _version_unavailable_logged.add((model_id, version_id))
+    logger.error(f"whisper_version_disabled model={model_id} version={version_id[:12]}")
+    return True
+
+
+def whisper_input(is_fast_model, audio_url, language):
+    """Each model gets the inputs its own schema names, so nothing relies on unknown keys being ignored."""
+    if is_fast_model:
+        # vaibhavs10/incredibly-fast-whisper: audio, batch_size, diarise_audio, hf_token, language, task, timestamp
+        return {"audio": audio_url, "language": language, "task": "transcribe", "timestamp": "chunk"}
+    return {
+        "audio": audio_url,
+        "language": language,
+        "translate": False,
+        "temperature": 0,
+        "transcription": "srt",  # SRT, for the timestamps parse_srt reads
+    }
+
+
+def check_whisper_pins():
+    """
+    Startup self-check (WHISPER_PIN R3): look up both pinned versions, so a dead pin is named in the
+    log at boot instead of at the next caption-less video. A version Replicate reports missing or
+    disabled logs the whisper_version_disabled ERROR line; a failure of the check itself (network,
+    auth) is a WARN. Never fatal.
+    """
+    for name, pin in (("FAST_WHISPER", FAST_WHISPER), ("OPENAI_WHISPER", OPENAI_WHISPER)):
+        if ":" not in pin:
+            logger.warning(f"whisper pin check: {name} is not set")
+            continue
+        model_id, version_id = pin.split(":", 1)
+        try:
+            replicate.models.get(model_id).versions.get(version_id)
+            logger.info(f"whisper pin check: {name} {model_id}:{version_id[:12]} is available")
+        except Exception as e:
+            if getattr(e, "status", None) in (404, 410, 422) or is_version_unavailable(e):
+                log_version_unavailable(model_id, version_id)
+            else:
+                first_line = str(e).strip().splitlines()[0] if str(e).strip() else ""
+                logger.warning(f"whisper pin check: could not check {name} ({type(e).__name__}: {first_line}); continuing")
+
+
 def summarize_download_error(stderr):
     """
     Pick the meaningful line from the downloader's stderr for the user-facing error.
@@ -514,19 +581,14 @@ def transcribe_chunk_replicate(chunk_info, model_type=None, model_version=None):
 
     attempt = 0
     throttle_attempts = 0
+    switched_model = False
 
     # Try to call Replicate API with retries
     while True:
         try:
             output = replicate.run(
                 f"{model_id}:{version_id}",
-                input={
-                    "audio": gcs_url,
-                    "language": language,
-                    "translate": False,
-                    "temperature": 0,
-                    "transcription": "srt"  # Use SRT format to get timestamps
-                }
+                input=whisper_input(is_fast_model, gcs_url, language)
             )
             
             # Handle different response formats based on model type
@@ -729,6 +791,29 @@ def transcribe_chunk_replicate(chunk_info, model_type=None, model_version=None):
             
         except Exception as e:
             message = str(e)
+
+            # A disabled or missing version: no retry on it; once on the other model (WHISPER_PIN R3).
+            # is_fast_model picks that model's inputs and its parser branch on the next pass.
+            if is_version_unavailable(e) and not switched_model:
+                log_version_unavailable(model_id, version_id)
+                failed_pin = f"{model_id}:{version_id[:12]}"
+                try:
+                    model_id, version_id, is_fast_model = get_model_info("openai" if is_fast_model else "fast")
+                except ValueError as config_error:
+                    logger.error(f"Chunk {chunk_info['id']}: {failed_pin} is unavailable and there is no other Whisper model: {config_error}")
+                    return {
+                        "chunk_id": chunk_info["id"],
+                        "start_time": chunk_info["start_time"],
+                        "duration": chunk_info["duration"],
+                        "error": message,
+                        "failed": True
+                    }
+                language = "english" if is_fast_model else "auto"
+                switched_model = True
+                attempt = 0
+                max_retries = 1  # the other model gets one attempt; throttle waits still apply
+                logger.warning(f"Chunk {chunk_info['id']}: {failed_pin} is unavailable; retrying once on {model_id}:{version_id[:12]}")
+                continue
 
             throttled = is_throttle_error(message)
             if throttled:
@@ -1949,6 +2034,9 @@ def main():
         sys.exit(1)
     
     logger.info("Starting video transcription service")
+
+    # WHISPER_PIN R3: name a dead Whisper pin at boot. In a thread, so a slow Replicate never delays readiness.
+    threading.Thread(target=check_whisper_pins, name="whisper-pin-check", daemon=True).start()
     
     # Start health server first
     try:

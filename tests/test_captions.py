@@ -1,4 +1,5 @@
 import copy
+import logging
 import json
 import os
 
@@ -214,6 +215,8 @@ def test_fetch_captions_reads_the_written_track(monkeypatch, tmp_path, json3):
 
 
 def test_fetch_captions_returns_none_on_errors(monkeypatch, tmp_path):
+    monkeypatch.setattr(captions.time, 'sleep', lambda s: None)
+
     def boom(*args, **kwargs):
         raise RuntimeError('HTTP Error 429')
 
@@ -318,3 +321,83 @@ def test_audio_download_and_metadata_probe_keep_the_env_budget():
     for name in ('cloud-vm-processor.py', 'yt-dlp-aduio-processor-v1.py'):
         source = open(os.path.join(os.path.dirname(captions.__file__), name), encoding='utf-8').read()
         assert 'attempts=' not in source, name
+
+
+# WHISPER_PIN R3a: a failed caption fetch is retried once before Whisper, and named in the log.
+@pytest.fixture
+def sleeps(monkeypatch):
+    slept = []
+    monkeypatch.setattr(captions.time, 'sleep', slept.append)
+    return slept
+
+
+def test_a_failed_caption_fetch_is_retried_once_and_can_succeed(monkeypatch, tmp_path, json3, sleeps, caplog):
+    written = tmp_path / 'Captioned.en.json3'
+    written.write_text(json.dumps(json3), encoding='utf-8')
+    listing = {'id': 'abc123def45', 'title': 'Captioned', 'subtitles': {}, 'automatic_captions': {'en': track()}}
+    downloaded = dict(listing, requested_subtitles={'en': {'ext': 'json3', 'filepath': str(written)}})
+    outcomes = [RuntimeError('ERROR: [youtube] abc123def45: Unable to download video subtitles for \'en\': HTTP Error 429'), downloaded]
+    calls = []
+
+    def fake_extract(opts, url, proxied, download=True, attempts=None):
+        calls.append(download)
+        value = outcomes.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value, 'x'
+
+    monkeypatch.setattr('ytdlp_opts.extract_with_bot_check_retry', fake_extract)
+    monkeypatch.setenv('CAPTIONS_RETRY_DELAY_SECONDS', '5')
+    with caplog.at_level(logging.INFO):
+        result = captions.fetch_captions(VIDEO_INFO['url'], 'en', work_dir=str(tmp_path), info=listing)
+    assert result['kind'] == 'auto' and calls == [True, True]
+    assert len(sleeps) == 1 and 5 <= sleeps[0] <= 7.5
+    assert 'captions_fetch_retry reason=ERROR: [youtube] abc123def45: Unable to download video subtitles' in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+def test_two_failed_caption_fetches_log_captions_fetch_failed_at_error(monkeypatch, tmp_path, sleeps, caplog):
+    calls = []
+
+    def boom(*args, **kwargs):
+        calls.append(1)
+        raise RuntimeError('ERROR: [youtube] abc123def45: Sign in to confirm you\u2019re not a bot\nsecond line')
+
+    monkeypatch.setattr('ytdlp_opts.extract_with_bot_check_retry', boom)
+    with caplog.at_level(logging.WARNING):
+        assert captions.fetch_captions(VIDEO_INFO['url'], 'en', work_dir=str(tmp_path)) is None
+    assert len(calls) == 2 and len(sleeps) == 1
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors == [f"captions_fetch_failed reason=ERROR: [youtube] abc123def45: Sign in to confirm you\u2019re not a bot "
+                      f"url={VIDEO_INFO['url']}; falling back to Whisper"]
+
+
+def test_a_listed_track_that_is_not_written_is_a_failure_and_retried(monkeypatch, tmp_path, sleeps, caplog):
+    calls = []
+
+    def not_written(*args, **kwargs):
+        calls.append(1)
+        return {'subtitles': {'en': track()}, 'requested_subtitles': {}}, 'x'
+
+    monkeypatch.setattr('ytdlp_opts.extract_with_bot_check_retry', not_written)
+    with caplog.at_level(logging.ERROR):
+        assert captions.fetch_captions(VIDEO_INFO['url'], 'en', work_dir=str(tmp_path),
+                                       info={'subtitles': {'en': track()}}) is None
+    assert len(calls) == 2
+    assert 'captions_fetch_failed reason=caption track en (manual) was listed but no json3 file was written' in caplog.text
+
+
+def test_no_usable_track_is_not_a_failure_and_not_retried(monkeypatch, tmp_path, sleeps, caplog):
+    monkeypatch.setattr('ytdlp_opts.extract_with_bot_check_retry', lambda *a, **k: ({'subtitles': {}}, 'x'))
+    with caplog.at_level(logging.INFO):
+        assert captions.fetch_captions(VIDEO_INFO['url'], 'en', work_dir=str(tmp_path)) is None
+    assert sleeps == [] and 'captions_fetch' not in caplog.text
+
+
+@pytest.mark.parametrize('value, low, high', [(None, 5, 7.5), ('0', 0, 0), ('2', 2, 3), ('-1', 0, 0), ('junk', 5, 7.5)])
+def test_captions_retry_delay(monkeypatch, value, low, high):
+    if value is None:
+        monkeypatch.delenv('CAPTIONS_RETRY_DELAY_SECONDS', raising=False)
+    else:
+        monkeypatch.setenv('CAPTIONS_RETRY_DELAY_SECONDS', value)
+    assert low <= captions.captions_retry_delay() <= high

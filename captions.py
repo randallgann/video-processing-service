@@ -12,6 +12,9 @@ import glob
 import json
 import logging
 import os
+import random
+import re
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +36,29 @@ def captions_attempts():
         return max(1, int(os.environ.get('CAPTIONS_ATTEMPTS', '1')))
     except ValueError:
         return 1
+
+
+def captions_retry_delay():
+    """
+    Seconds before the one caption retry (CAPTIONS_RETRY_DELAY_SECONDS, default 5, floor 0), plus up to
+    50 % jitter so parallel workers do not retry in step (WHISPER_PIN R3a). Read at call time.
+    """
+    try:
+        base = max(0.0, float(os.environ.get('CAPTIONS_RETRY_DELAY_SECONDS', '5')))
+    except ValueError:
+        base = 5.0
+    return base + random.uniform(0, 0.5 * base)
+
+
+def caption_failure_reason(error):
+    """The error as one short line for the captions_fetch_failed log line: first non-empty line, 160 chars."""
+    lines = [line.strip() for line in str(error).splitlines() if line.strip()]
+    reason = re.sub(r'\s+', ' ', lines[0] if lines else type(error).__name__)
+    return reason[:160]
+
+
+class CaptionFetchError(Exception):
+    """A listed track that could not be fetched: a failure (retried once), not an absence of captions."""
 
 
 def captions_enabled():
@@ -249,50 +275,64 @@ def fetch_captions(url, lang='en', *, work_dir, info=None):
     one timedtext request per video, none when there is no usable track.
 
     Returns {segments, language, kind, duration_seconds, title, channel_title,
-    upload_date}, or None when there is no usable track. Never raises: any failure is
-    logged and returns None so the caller falls back to Whisper.
+    upload_date}, or None when there is no usable track. Never raises: a failed fetch is
+    retried once after a short backoff (WHISPER_PIN R3a: under 32 parallel downloads the
+    caption fetch failed and the videos went to Whisper), then logged at ERROR as
+    `captions_fetch_failed reason=<summary>` and returns None so the caller falls back to
+    Whisper. No usable track is not a failure: it returns None at once, with no retry.
     """
+    for attempt in (1, 2):
+        try:
+            return _fetch_captions_once(url, lang, work_dir=work_dir, info=info)
+        except Exception as e:
+            reason = caption_failure_reason(e)
+            if attempt == 1:
+                delay = captions_retry_delay()
+                logger.warning(f"captions_fetch_retry reason={reason} url={url}; retrying once in {delay:.1f}s")
+                time.sleep(delay)
+                continue
+            logger.error(f"captions_fetch_failed reason={reason} url={url}; falling back to Whisper")
+            return None
+
+
+def _fetch_captions_once(url, lang, *, work_dir, info):
+    """One caption fetch. None when there is no usable track; raises on a failure."""
     from ytdlp_opts import build_probe_opts, build_ydl_opts, extract_with_bot_check_retry
 
-    try:
-        if info is None:
-            probe_opts = build_probe_opts(work_dir)
-            info, _ = extract_with_bot_check_retry(probe_opts, url, proxied=bool(probe_opts.get('proxy')), download=False,
-                                                   attempts=captions_attempts())
-        picked = pick_track(info, lang)
-        if not picked:
-            logger.info(f"No usable '{lang}' caption track for {url}")
-            return None
-        code, kind = picked
-        logger.info(f"Fetching {kind} caption track {code} for {url}")
-        opts = build_ydl_opts(work_dir, audio=False, lang=code)
-        info, _ = extract_with_bot_check_retry(opts, url, proxied=bool(opts.get('proxy')), attempts=captions_attempts())
-        path = _caption_file(info, code, work_dir)
-        if not path:
-            logger.warning(f"Caption track {code} ({kind}) was listed but no json3 file was written")
-            return None
-        with open(path, 'r', encoding='utf-8') as f:
-            cues = dedupe_rolling(json3_to_cues(json.load(f)))
-        video_info = {
-            "url": url,
-            "id": info.get('id', ''),
-            "title": info.get('title') or '',
-            "upload_date": format_upload_date(info.get('upload_date')),
-        }
-        segments = cues_to_segments(cues, video_info)
-        if not segments:
-            logger.info(f"Caption track {code} ({kind}) for {url} has no text")
-            return None
-        duration = info.get('duration')
-        return {
-            "segments": segments,
-            "language": normalize_language(code),
-            "kind": kind,
-            "duration_seconds": int(round(duration)) if duration else None,
-            "title": info.get('title'),
-            "channel_title": info.get('channel') or info.get('uploader'),
-            "upload_date": video_info["upload_date"],
-        }
-    except Exception as e:
-        logger.warning(f"Caption fetch failed for {url}, falling back to Whisper: {e}")
+    if info is None:
+        probe_opts = build_probe_opts(work_dir)
+        info, _ = extract_with_bot_check_retry(probe_opts, url, proxied=bool(probe_opts.get('proxy')), download=False,
+                                               attempts=captions_attempts())
+    picked = pick_track(info, lang)
+    if not picked:
+        logger.info(f"No usable '{lang}' caption track for {url}")
         return None
+    code, kind = picked
+    logger.info(f"Fetching {kind} caption track {code} for {url}")
+    opts = build_ydl_opts(work_dir, audio=False, lang=code)
+    info, _ = extract_with_bot_check_retry(opts, url, proxied=bool(opts.get('proxy')), attempts=captions_attempts())
+    path = _caption_file(info, code, work_dir)
+    if not path:
+        raise CaptionFetchError(f"caption track {code} ({kind}) was listed but no json3 file was written")
+    with open(path, 'r', encoding='utf-8') as f:
+        cues = dedupe_rolling(json3_to_cues(json.load(f)))
+    video_info = {
+        "url": url,
+        "id": info.get('id', ''),
+        "title": info.get('title') or '',
+        "upload_date": format_upload_date(info.get('upload_date')),
+    }
+    segments = cues_to_segments(cues, video_info)
+    if not segments:
+        logger.info(f"Caption track {code} ({kind}) for {url} has no text")
+        return None
+    duration = info.get('duration')
+    return {
+        "segments": segments,
+        "language": normalize_language(code),
+        "kind": kind,
+        "duration_seconds": int(round(duration)) if duration else None,
+        "title": info.get('title'),
+        "channel_title": info.get('channel') or info.get('uploader'),
+        "upload_date": video_info["upload_date"],
+    }
