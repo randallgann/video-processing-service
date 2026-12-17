@@ -58,6 +58,23 @@ AUDIO_CHUNKS_BUCKET = os.environ.get('AUDIO_CHUNKS_BUCKET', 'rag-widget-audio-ch
 PROGRESS_TOPIC_ID = os.environ.get('PROGRESS_TOPIC_ID', '')
 RESULTS_TOPIC_ID = os.environ.get('RESULTS_TOPIC_ID', '')
 MAX_MESSAGES = int(os.environ.get('MAX_MESSAGES', '1'))
+
+
+def parse_download_concurrency(value, default=2):
+    """DOWNLOAD_CONCURRENCY: downloads at once in this process (TRANSCRIPTOR_MEMORY R3). Each download runs yt-dlp
+    with a deno JS-challenge solver, so this bounds memory; captions, uploads and transcription are not limited by it."""
+    try:
+        n = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default, f"DOWNLOAD_CONCURRENCY={value!r} is not a whole number; using {default}"
+    if n < 1:
+        return default, f"DOWNLOAD_CONCURRENCY={n} is below 1; using {default}"
+    return n, None
+
+
+DOWNLOAD_CONCURRENCY, _download_concurrency_warning = parse_download_concurrency(os.environ.get('DOWNLOAD_CONCURRENCY', '2'))
+DOWNLOAD_WAIT_LOG_SECONDS = 60
+_download_slots = threading.BoundedSemaphore(DOWNLOAD_CONCURRENCY)
 CHUNK_LENGTH_SECONDS = int(os.environ.get('CHUNK_LENGTH_SECONDS', '300'))  # 5 minutes by default
 MAX_CONCURRENT_UPLOADS = int(os.environ.get('MAX_CONCURRENT_UPLOADS', '5'))
 MAX_CONCURRENT_TRANSCRIPTIONS = int(os.environ.get('MAX_CONCURRENT_TRANSCRIPTIONS', '5'))
@@ -258,6 +275,20 @@ def summarize_download_error(stderr):
     if errors:
         return errors[-1]
     return lines[-1] if lines else 'unknown download error'
+
+
+def download_with_slot(video_url, output_dir):
+    """download_video, at most DOWNLOAD_CONCURRENCY at once; one INFO line when the wait for a slot passes 60 s."""
+    waited_from = time.monotonic()
+    if not _download_slots.acquire(timeout=DOWNLOAD_WAIT_LOG_SECONDS):
+        logger.info(f"download_slot_wait waiting over {DOWNLOAD_WAIT_LOG_SECONDS}s for one of {DOWNLOAD_CONCURRENCY} "
+                    f"download slots: {video_url}")
+        _download_slots.acquire()
+        logger.info(f"Download slot free after {time.monotonic() - waited_from:.0f}s: {video_url}")
+    try:
+        return download_video(video_url, output_dir)
+    finally:
+        _download_slots.release()
 
 
 def download_video(video_url, output_dir):
@@ -1570,7 +1601,7 @@ def process_message(message):
         )
 
         try:
-            audio_path, desc_path = download_video(video_url, work_dir)
+            audio_path, desc_path = download_with_slot(video_url, work_dir)
         except Exception as e:
             # Bot check: the downloader already walked the proxy pool, a redelivery would hit
             # the same wall. Permanent: the video is gated, gone or blocked.
@@ -2037,6 +2068,9 @@ def main():
         sys.exit(1)
     
     logger.info("Starting video transcription service")
+    if _download_concurrency_warning:
+        logger.warning(_download_concurrency_warning)
+    logger.info(f"Messages at once: {MAX_MESSAGES}; downloads at once: {DOWNLOAD_CONCURRENCY}")
 
     # WHISPER_PIN R3: name a dead Whisper pin at boot. In a thread, so a slow Replicate never delays readiness.
     threading.Thread(target=check_whisper_pins, name="whisper-pin-check", daemon=True).start()

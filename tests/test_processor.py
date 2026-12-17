@@ -1,4 +1,7 @@
 import json
+import os
+import threading
+import time
 import logging
 import py_compile
 
@@ -630,3 +633,92 @@ def test_whisper_quality_unaffected_by_the_kill_switch(worker, monkeypatch, capl
     assert calls['fetch_captions'] == [] and calls['download'] == 1
     assert calls['completions'][0]['transcript_source'] == 'whisper'
     assert 'Captions disabled' not in caplog.text
+
+
+# TRANSCRIPTOR_MEMORY R3: at most DOWNLOAD_CONCURRENCY downloads at once; the other stages are not limited
+def test_downloads_are_serialised_but_other_stages_are_not(worker, processor, monkeypatch):
+    run, calls, state = worker
+    state['captions'] = None
+    monkeypatch.setattr(processor, '_download_slots', threading.BoundedSemaphore(1))
+    lock = threading.Lock()
+    active = {'download': 0, 'download_max': 0}
+    all_transcribing = threading.Barrier(3, timeout=5)
+    plain_download = processor.download_video
+    plain_transcribe = processor.transcribe_chunks_parallel
+
+    def download_video(url, out_dir):
+        with lock:
+            active['download'] += 1
+            active['download_max'] = max(active['download_max'], active['download'])
+        time.sleep(0.05)
+        try:
+            return plain_download(url, out_dir)
+        finally:
+            with lock:
+                active['download'] -= 1
+
+    def transcribe(chunks, **kw):
+        all_transcribing.wait()   # breaks (and the test fails) unless all three are transcribing at once
+        return plain_transcribe(chunks, **kw)
+
+    monkeypatch.setattr(processor, 'download_video', download_video)
+    monkeypatch.setattr(processor, 'transcribe_chunks_parallel', transcribe)
+    messages = []
+    threads = [threading.Thread(target=lambda: messages.append(run(request(quality='standard')))) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert calls['download'] == 3 and active['download_max'] == 1
+    assert not all_transcribing.broken and calls['transcribe'] == 3
+    assert [m.acks for m in messages] == [1, 1, 1]
+    assert [c['status'] for c in calls['completions']] == ['completed'] * 3
+
+
+def test_slot_wait_over_the_threshold_is_logged_once(processor, monkeypatch, caplog):
+    monkeypatch.setattr(processor, '_download_slots', threading.BoundedSemaphore(1))
+    monkeypatch.setattr(processor, 'DOWNLOAD_WAIT_LOG_SECONDS', 0.05)
+    monkeypatch.setattr(processor, 'download_video', lambda url, out: ('a', 'd'))
+    processor._download_slots.acquire()
+    result = {}
+    with caplog.at_level(logging.INFO):
+        t = threading.Thread(target=lambda: result.update(r=processor.download_with_slot(URL, '/tmp')))
+        t.start()
+        time.sleep(0.2)
+        processor._download_slots.release()
+        t.join(5)
+    assert result['r'] == ('a', 'd')
+    waits = [r.getMessage() for r in caplog.records if r.getMessage().startswith('download_slot_wait')]
+    assert len(waits) == 1 and 'one of' in waits[0]
+    assert processor._download_slots.acquire(blocking=False), 'the slot is released after the download'
+
+
+def test_no_wait_line_when_a_slot_is_free(processor, monkeypatch, caplog):
+    monkeypatch.setattr(processor, '_download_slots', threading.BoundedSemaphore(2))
+    monkeypatch.setattr(processor, 'download_video', lambda url, out: ('a', 'd'))
+    with caplog.at_level(logging.INFO):
+        assert processor.download_with_slot(URL, '/tmp') == ('a', 'd')
+    assert not [r for r in caplog.records if 'download_slot_wait' in r.getMessage()]
+
+
+def test_slot_is_released_when_the_download_fails(processor, monkeypatch):
+    monkeypatch.setattr(processor, '_download_slots', threading.BoundedSemaphore(1))
+
+    def boom(url, out):
+        raise RuntimeError('page needs to be reloaded')
+    monkeypatch.setattr(processor, 'download_video', boom)
+    with pytest.raises(RuntimeError):
+        processor.download_with_slot(URL, '/tmp')
+    assert processor._download_slots.acquire(blocking=False)
+
+
+@pytest.mark.parametrize('value, expected, warns', [
+    ('2', 2, False), ('1', 1, False), (' 4 ', 4, False), ('0', 2, True), ('-3', 2, True), ('', 2, True),
+    ('two', 2, True), (None, 2, True)])
+def test_download_concurrency_parse(processor, value, expected, warns):
+    n, warning = processor.parse_download_concurrency(value)
+    assert n == expected and bool(warning) == warns
+
+
+def test_download_concurrency_defaults_to_two(processor):
+    assert processor.DOWNLOAD_CONCURRENCY == 2 or os.environ.get('DOWNLOAD_CONCURRENCY')
